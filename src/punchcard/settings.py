@@ -99,6 +99,22 @@ class Settings:
             self.data = values.copy()
         self.on_change.emit(self.data.copy())
 
+    def default_meeting_issue(self) -> str | None:
+        """Issue to assign when a new meeting is recorded; None leaves it local."""
+        return self.load().get('default_meeting_issue') or None
+
+    def set_default_meeting_issue(self, issue_key: str | None) -> None:
+        """Only future meetings adopt this setting; existing sessions are untouched."""
+        current = self.load()
+        key = (issue_key or '').strip().upper()
+        if (current.get('default_meeting_issue') or '') == key:
+            return
+        if key:
+            current['default_meeting_issue'] = key
+        else:
+            current.pop('default_meeting_issue', None)
+        self.save(current)
+
     def token_expiry_value(self, kind: str) -> str:
         return token_expiry_value(kind, settings=self.load())
 
@@ -209,6 +225,8 @@ class Settings:
             self.database.invalidate_jira_authorization()
             if identity_changed:
                 current['tempo_sync_enabled'] = False
+                # Never carry a meeting default into a different Jira identity.
+                current.pop('default_meeting_issue', None)
         if token:
             self.vault.set_password(KEYRING_SERVICE, f'{url}|{email}', token)
         if (current.get('jira_url', '').rstrip('/'), current.get('jira_email', '')) != (url, email):
@@ -237,7 +255,8 @@ class Settings:
             self.vault.delete_password(KEYRING_SERVICE, f'{url}|{email}')
         for key in ('jira_url', 'jira_email', 'jira_token_expiry_date', 'jira_token_expires_at',
                     'jira_token_validity_days_at_save', 'jira_connection_state',
-                    'jira_connection_detail', 'jira_connection_checked_at', 'tempo_account_id'):
+                    'jira_connection_detail', 'jira_connection_checked_at', 'tempo_account_id',
+                    'default_meeting_issue'):
             current.pop(key, None)
         current.update({'jira_url': '', 'jira_email': '', 'tempo_sync_enabled': False})
         self.database.invalidate_jira_authorization()

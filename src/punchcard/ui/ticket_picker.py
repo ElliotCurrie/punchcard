@@ -5,15 +5,21 @@ from collections import defaultdict
 import requests
 from nicegui import ui
 
-from .layout import window_layout
+from .layout import window_layout, open_view
 
 
 class TicketPicker:
-    def __init__(self, desktop, jira, connectivity, *, on_start_tracking):
+    def __init__(self, desktop, jira, connectivity, *, on_start_tracking,
+                 on_set_default_meeting_issue, on_associate_meeting):
         self.desktop = desktop
         self.jira = jira
         self.connectivity = connectivity
         self.on_start_tracking = on_start_tracking
+        self.on_set_default_meeting_issue = on_set_default_meeting_issue
+        self.on_associate_meeting = on_associate_meeting
+        self._selection = ('tracking', None)
+        self._selection_version = 0
+        self._edit_choice = None  # Ephemeral callback; never edits a session itself.
         self.selected_ticket_key: str | None = None
         self._revision = 0
 
@@ -28,6 +34,46 @@ class TicketPicker:
         self.selected_ticket_key = issue_key
         return True
 
+    def _open(self, purpose: str, session_id: int | None = None, *, fresh: bool = False) -> None:
+        selection = (purpose, session_id)
+        # One native picker is reused for tracking, settings and meeting edits.
+        # Its live page reconciles changed contexts; no forced reload is needed.
+        if selection != self._selection or fresh:
+            self._selection = selection
+            self._selection_version += 1
+        open_view(self.desktop, 'tickets')
+
+    def open_for_tracking(self) -> None:
+        self._edit_choice = None
+        self._open('tracking')
+
+    def open_for_default(self) -> None:
+        self._edit_choice = None
+        self._open('default')
+
+    def open_for_meeting(self, session_id: int) -> None:
+        self._edit_choice = None
+        self._open('meeting', session_id)
+
+    def open_for_session_edit(self, session_id: int, kind: str, on_choose) -> int:
+        """Choose a *draft* Jira issue for a Timesheet editor, without saving."""
+        if kind not in ('ticket', 'meeting', 'other'):
+            raise ValueError('Unsupported session kind for Jira selection')
+        self._edit_choice = on_choose
+        # A fresh version is required even if the same session is edited twice.
+        self._open('edit_meeting' if kind == 'meeting' else 'edit_ticket', session_id, fresh=True)
+        return self._selection_version
+
+    def close_session_edit(self, session_id: int, request_version: int | None) -> None:
+        """Invalidate any pending picker work when its editor closes."""
+        if (self._selection[0] in ('edit_ticket', 'edit_meeting')
+                and self._selection[1] == session_id
+                and self._selection_version == request_version):
+            self._edit_choice = None
+            self._selection = ('tracking', None)
+            self._selection_version += 1
+            self.desktop.command('hide', window='tickets')
+
     def start_tracking_selected(self) -> bool:
         return bool(self.selected_ticket_key and
                     self.on_start_tracking(self.selected_ticket_key))
@@ -39,9 +85,16 @@ class TicketPicker:
     def register_page(self) -> None:
         @ui.page('/tickets')
         def render_ticket_picker():
+            # The native picker is a reusable window. Its purpose can change
+            # without the page being recreated (e.g. tracking -> Settings).
+            context = {
+                'purpose': self._selection[0],
+                'session_id': self._selection[1],
+                'version': self._selection_version,
+            }
             ui.add_css('.q-tree__node-header{min-height:36px;}')
             state = {
-                'assigned_only': True,
+                'assigned_only': context['purpose'] == 'tracking',
                 'query': '',
                 'spaces': [],
                 'spaces_loaded': False,
@@ -263,7 +316,57 @@ class TicketPicker:
                             continue
                     await load_space(space_key)
 
+            def reconcile_context() -> bool:
+                """Update the *visible* picker if another view requested it.
+
+                pywebview's show/load_url is asynchronous, so reloading the same
+                URL is not a reliable way to switch the picker's action. We
+                update labels, filters and selection state in this NiceGUI page.
+                """
+                if context['version'] == self._selection_version:
+                    return False
+                context['purpose'], context['session_id'] = self._selection
+                context['version'] = self._selection_version
+
+                # Cancel any search started for the previous action and clear
+                # its selection before offering the new action.
+                task = state['search_task']
+                if task and not task.done():
+                    task.cancel()
+                state['search_task'] = None
+                state['search_generation'] += 1
+                state['search_results'] = []
+                state['search_next_token'] = None
+                state['assigned_only'] = context['purpose'] == 'tracking'
+                state['expanded'] = set()
+                state['initial_expansion'] = False
+                state['query'] = ''
+                tree.deselect()
+                heading_label.set_text(self._heading(context['purpose']))
+                instruction_label.set_text(self._instruction(context['purpose']))
+                # set_value may raise a value-change callback; both handlers
+                # agree on the same fresh state and never assign an issue.
+                assigned_checkbox.set_value(state['assigned_only'])
+                search_input.set_value('')
+                refresh_tree()
+                if not state['assigned_only'] and not state['spaces_loaded']:
+                    asyncio.create_task(load_spaces())
+                return True
+
+            def ensure_current_selection() -> bool:
+                if not reconcile_context():
+                    return True
+                # A click begun on an old page must never apply to the new
+                # purpose/meeting. The updated page accepts the next click.
+                ui.notify('Picker action updated. Select the issue again.', type='info')
+                return False
+
             async def select_node(e) -> None:
+                if not ensure_current_selection():
+                    return
+                action_version = context['version']
+                action_purpose = context['purpose']
+                action_session_id = context['session_id']
                 key = e.value
                 if not key:
                     return
@@ -306,11 +409,27 @@ class TicketPicker:
                     ui.notify('This Jira issue is no longer selectable', type='warning')
                     tree.deselect()
                     return
-                if not self.select_ticket(key) or not self.start_tracking_selected():
-                    ui.notify('Could not start tracking this issue', type='warning')
+                if not ensure_current_selection() or action_version != context['version']:
                     tree.deselect()
                     return
-                ui.notify(f'Selected {key}', type='positive')
+                try:
+                    if action_purpose == 'default':
+                        success = self.on_set_default_meeting_issue(key)
+                    elif action_purpose == 'meeting':
+                        success = self.on_associate_meeting(action_session_id, key)
+                    elif action_purpose in ('edit_meeting', 'edit_ticket'):
+                        success = bool(self._edit_choice and self._edit_choice(key))
+                    else:
+                        success = self.select_ticket(key) and self.start_tracking_selected()
+                    if not success:
+                        raise ValueError('Could not select this Jira issue')
+                except Exception as exc:
+                    ui.notify(str(exc), type='negative')
+                    tree.deselect()
+                    return
+                ui.notify(f'Selected {key} — save the Timesheet edit to apply'
+                          if action_purpose in ('edit_meeting', 'edit_ticket') else
+                          f'Selected {key}', type='positive')
                 self.desktop.command('hide', window='tickets')
 
             async def perform_search(generation: int, *, next_page: bool = False) -> None:
@@ -396,17 +515,19 @@ class TicketPicker:
 
             with window_layout(self.desktop, 'tickets', 'PUNCHCARD / ISSUES', padding=18):
                 with ui.row().classes('items-center justify-between w-full'):
-                    ui.label('Select Jira issue').classes('text-h6')
+                    heading_label = ui.label(
+                        self._heading(context['purpose'])).classes('text-h6')
                     refresh_button = ui.button(icon='refresh', on_click=refresh_data).props('flat dense round')
 
-                ui.input('Search Jira', placeholder='Issue key, summary or space',
-                         on_change=change_query).props('outlined dense clearable').classes('w-full')
+                search_input = ui.input('Search Jira', placeholder='Issue key, summary or space',
+                                        on_change=change_query).props(
+                                            'outlined dense clearable').classes('w-full')
                 offline_notice = ui.label('Offline - showing cached issues').classes(
                     'text-caption text-amber-8')
                 refresh_offline_notice()
-                ui.checkbox('Assigned to me', value=True,
-                            on_change=change_assignment).classes('text-body2')
-
+                assigned_checkbox = ui.checkbox(
+                    'Assigned to me', value=state['assigned_only'],
+                    on_change=change_assignment).classes('text-body2')
                 tree = ui.tree([], on_select=select_node, on_expand=expand_nodes).classes('w-full')
                 tree.props('dense')
                 tree.add_slot('default-header', """
@@ -438,8 +559,8 @@ class TicketPicker:
                         perform_search(state['search_generation'], next_page=True)))
                 search_more.props('flat dense').classes('w-full')
                 search_more.set_visibility(False)
-                ui.label('Select any unfinished issue to start tracking.').classes(
-                    'text-caption text-grey-7')
+                instruction_label = ui.label(
+                    self._instruction(context['purpose'])).classes('text-caption text-grey-7')
 
                 refresh_tree()
                 ui.timer(0.1, load_spaces, once=True)
@@ -452,6 +573,28 @@ class TicketPicker:
                         refresh_tree()
 
                 ui.timer(1.0, refresh_changed)
+                # Keep the existing native window correct even when pywebview
+                # did not finish navigating away from its previous page.
+                ui.timer(0.4, reconcile_context)
+                reconcile_context()
+
+    @staticmethod
+    def _heading(purpose: str) -> str:
+        return {
+            'default': 'Default meeting issue',
+            'meeting': 'Associate meeting with Jira issue',
+            'edit_ticket': 'Change tracked Jira issue',
+            'edit_meeting': 'Change meeting Jira issue',
+        }.get(purpose, 'Select Jira issue')
+
+    @staticmethod
+    def _instruction(purpose: str) -> str:
+        return {
+            'default': 'Select the issue new meetings will use by default.',
+            'meeting': 'Select an unfinished issue for this meeting.',
+            'edit_ticket': 'Select an issue for this session. Save the Timesheet edit to apply.',
+            'edit_meeting': 'Select a Jira issue for this meeting. Save the Timesheet edit to apply.',
+        }.get(purpose, 'Select any unfinished issue to start tracking.')
 
     @staticmethod
     def _message_node(space_key: str, message: str) -> dict:

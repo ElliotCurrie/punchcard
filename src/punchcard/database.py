@@ -224,6 +224,35 @@ class Database:
                           WHERE ended_at IS NULL AND kind='meeting' ''',
                        (title, json.dumps(metadata, ensure_ascii=False)))
 
+    def associate_active_meeting(self, session_id: int, issue_key: str | None) -> None:
+        """Only update the specified active meeting; never alter tracking state."""
+        with self.connection() as db:
+            result = db.execute("UPDATE sessions SET ticket_key=? "
+                                "WHERE id=? AND kind='meeting' AND ended_at IS NULL",
+                                (issue_key or None, session_id))
+            if result.rowcount != 1:
+                raise ValueError('This meeting is no longer active. Edit it in Timesheet instead.')
+        self.notify_change()
+
+    def associate_completed_meeting(self, session_id: int, issue_key: str | None) -> None:
+        """Reassign a recorded meeting; keep its Tempo ID for an update, never a repost."""
+        with self.connection() as db:
+            row = db.execute("SELECT ticket_key FROM sessions WHERE id=? AND kind='meeting' "
+                             "AND ended_at IS NOT NULL", (session_id,)).fetchone()
+            if row is None:
+                raise ValueError('This is not a completed meeting.')
+            if row['ticket_key'] == (issue_key or None):
+                return
+            linked = db.execute('SELECT state FROM tempo_sync WHERE session_id=?',
+                                (session_id,)).fetchone()
+            if linked and linked['state'] in ('sending', 'uncertain'):
+                raise ValueError('Resolve the in-flight/uncertain Tempo result before changing this meeting')
+            db.execute('UPDATE sessions SET ticket_key=? WHERE id=?', (issue_key or None, session_id))
+            if linked:
+                db.execute("UPDATE tempo_sync SET state='pending', error=NULL WHERE session_id=?",
+                           (session_id,))
+        self.notify_change()
+
     def close_session(self, reason: str = 'manual', when: str | None = None):
         with self.connection() as db:
             row = db.execute('SELECT id, started_at FROM sessions WHERE ended_at IS NULL').fetchone()

@@ -24,6 +24,7 @@ from .tempo import Tempo
 from .timesheet import Timesheet
 from .tracker import SessionTracker
 from .ui.settings import SettingsView
+from .ui.connections import ConnectionsView
 from .ui.ticket_picker import TicketPicker
 from .ui.timesheet import TimesheetView
 from .ui.user_guide import UserGuideView
@@ -44,7 +45,8 @@ class Application:
         self.jira = Jira(self.settings, self.database)
         self.tempo = Tempo(self.settings, self.database)
         self.connectivity = Connectivity(self.settings)
-        self.tracker = SessionTracker(self.database)
+        self.tracker = SessionTracker(
+            self.database, default_meeting_issue=self.settings.default_meeting_issue)
         self.timesheet = Timesheet(self.database)
         self.teams = TeamsCallMonitor(self._on_teams_event)
         self.desktop = Desktop(
@@ -58,15 +60,26 @@ class Application:
         self.widget = Widget(
             self.desktop, self.tracker, self.jira, self.settings, self.connectivity,
             on_toggle_tracking=self.toggle_tracking,
+            on_choose_tracking_issue=lambda: self.ticket_picker.open_for_tracking(),
+            on_choose_meeting_issue=lambda sid: self.ticket_picker.open_for_meeting(sid),
         )
         self.ticket_picker = TicketPicker(
             self.desktop, self.jira, self.connectivity,
             on_start_tracking=self.start_tracking_ticket,
+            on_set_default_meeting_issue=self.set_default_meeting_issue,
+            on_associate_meeting=self.associate_meeting,
         )
         self.timesheet_view = TimesheetView(
             self.desktop, self.timesheet, self.tempo, self.settings, self.jira,
+            on_choose_edit_issue=lambda sid, kind, on_choose: (
+                self.ticket_picker.open_for_session_edit(sid, kind, on_choose)),
+            on_close_edit_issue=lambda sid, request_version: (
+                self.ticket_picker.close_session_edit(sid, request_version)),
         )
-        self.settings_view = SettingsView(self.desktop, self.settings, self.jira, self.tempo)
+        self.connections_view = ConnectionsView(self.settings, self.jira, self.tempo)
+        self.settings_view = SettingsView(
+            self.desktop, self.settings, self.connections_view,
+            on_choose_default_issue=lambda: self.ticket_picker.open_for_default())
         self.user_guide_view = UserGuideView(self.desktop, self.paths.user_guide)
 
         # The relationships between objects are all declared here.
@@ -90,6 +103,30 @@ class Application:
         if not ticket or ticket['status_category'] == 'done':
             return False
         self.tracker.start_ticket_session(ticket_key, ticket['title'])
+        return True
+
+    def _selectable_jira_issue(self, issue_key: str) -> str:
+        issue = self.jira.get_ticket(issue_key)
+        if not issue or issue.get('status_category') == 'done':
+            raise ValueError('This Jira issue is not available. Refresh or choose another issue.')
+        return issue['issue_key']
+
+    def set_default_meeting_issue(self, issue_key: str) -> bool:
+        self.settings.set_default_meeting_issue(self._selectable_jira_issue(issue_key))
+        return True
+
+    def associate_active_meeting(self, session_id: int, issue_key: str | None) -> bool:
+        key = self._selectable_jira_issue(issue_key) if issue_key else None
+        self.tracker.associate_active_meeting(session_id, key)
+        return True
+
+    def associate_meeting(self, session_id: int, issue_key: str | None) -> bool:
+        """Route by session identity: picker can stay open after a call ends."""
+        key = self._selectable_jira_issue(issue_key) if issue_key else None
+        active = self.tracker.status()['current']
+        if active and active['id'] == session_id:
+            return self.associate_active_meeting(session_id, key)
+        self.timesheet.associate_meeting(session_id, key)
         return True
 
     def toggle_tracking(self) -> bool:
@@ -127,6 +164,9 @@ class Application:
                 self.tracker.on_teams_call_started(evidence.title, evidence.as_metadata())
             elif event == 'update':
                 self.tracker.on_teams_call_updated(evidence.title, evidence.as_metadata())
+            elif event == 'switch':
+                self.tracker.on_teams_call_switched(
+                    evidence.title, evidence.as_metadata(), when=evidence.transition_at)
             elif event == 'end':
                 self.tracker.on_teams_call_ended()
 

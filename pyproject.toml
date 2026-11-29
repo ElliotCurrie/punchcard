@@ -11,6 +11,7 @@ dependencies = [
     "nicegui>=2.14",
     "pillow>=10",
     "psutil>=5.9 ; sys_platform == 'win32'",
+    "pyinstaller>=6.22.3",
     "pystray>=0.19",
     "pywebview>=5",
     "pywin32>=306 ; sys_platform == 'win32'",

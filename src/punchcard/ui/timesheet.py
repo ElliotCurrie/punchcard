@@ -13,12 +13,15 @@ from .layout import format_timesheet_total, window_layout
 
 
 class TimesheetView:
-    def __init__(self, desktop, timesheet, tempo, settings, jira):
+    def __init__(self, desktop, timesheet, tempo, settings, jira, *,
+                 on_choose_edit_issue, on_close_edit_issue):
         self.desktop = desktop
         self.timesheet = timesheet
         self.tempo = tempo
         self.settings = settings
         self.jira = jira
+        self.on_choose_edit_issue = on_choose_edit_issue
+        self.on_close_edit_issue = on_close_edit_issue
         self._revision = 0
 
     def invalidate(self, *_args) -> None:
@@ -129,8 +132,16 @@ class TimesheetView:
                 signature_state = {'day': None, 'value': None, 'revision': self._revision}
                 displayed = {'rows': [], 'day': None}
 
+                def issue_description(key: str | None) -> str:
+                    """Human-readable association, using the existing Jira cache."""
+                    if not key:
+                        return 'Unassigned'
+                    ticket = self.jira.get_ticket(key)
+                    return f"{key} · {ticket['title']}" if ticket else key
+
                 def render_session(row, *, tempo_enabled: bool, sync_cutoff: str):
-                    label = row['ticket_key'] or row['kind'].title()
+                    label = ('Meeting' if row['kind'] == 'meeting' else
+                             row['ticket_key'] or row['kind'].title())
                     sync = self.timesheet.sync_detail(row['id'])
                     status = self.tempo.describe_session_sync(
                         row, sync, enabled=tempo_enabled, cutoff=sync_cutoff,
@@ -145,6 +156,9 @@ class TimesheetView:
                                 badge.tooltip(status['detail'])
                         if row['note']:
                             ui.label(row['note']).classes('text-caption text-grey-7')
+                        if row['kind'] == 'meeting':
+                            ui.label(issue_description(row['ticket_key'])).classes(
+                                'text-caption text-grey-7')
                         with ui.row().classes('w-full items-center justify-between no-wrap'):
                             ui.label(self.tempo.format_session_minutes(row)).classes(
                                 'text-caption text-grey-7',
@@ -193,39 +207,79 @@ class TimesheetView:
                     if not row['ended_at']:
                         ui.notify('Pause the active session before editing', color='warning')
                         return
-                    with ui.dialog() as dialog, ui.card().classes('w-96'):
+                    # The picker chooses a draft value. Only Save persists the edit,
+                    # preserving times, title, notes and Jira association as one transaction.
+                    draft = {
+                        'ticket_key': row['ticket_key'], 'open': True, 'picker_version': None,
+                        # A picker-driven title update must never overwrite a title the
+                        # user has edited in this dialog (including after a prior pick).
+                        'auto_title': row['title'],
+                    }
+                    with ui.dialog() as dialog, ui.card().classes('w-96 max-w-full gap-3'):
                         ui.label('Edit session').classes('text-h6')
                         session_title = ui.input('Activity title', value=row['title']).classes('w-full')
                         start = ui.input('Start', value=local_datetime(row['started_at']).strftime(
                             '%Y-%m-%dT%H:%M')).props('type=datetime-local').classes('w-full')
                         end = ui.input('End', value=local_datetime(row['ended_at']).strftime(
                             '%Y-%m-%dT%H:%M')).props('type=datetime-local').classes('w-full')
-                        opts = {'': 'Unassigned'} | {
-                            t['issue_key']: t['issue_key'] for t in self.jira.list_tickets()}
-                        if row['ticket_key'] and row['ticket_key'] not in opts:
-                            opts[row['ticket_key']] = row['ticket_key']
-                        issue = ui.select(opts, value=row['ticket_key'] or '',
-                                          label='Associate with Jira issue').classes('w-full')
+
+                        def choose_draft(key: str | None) -> bool:
+                            if not draft['open'] or key is None:
+                                return False
+                            if key != draft['ticket_key'] and row['kind'] == 'ticket':
+                                # Ticket session titles initially come from Jira. When
+                                # correcting the issue, offer the new issue's summary as
+                                # the new activity title too. Meeting titles are distinct.
+                                ticket = self.jira.get_ticket(key)
+                                if (ticket and ticket.get('title')
+                                        and session_title.value == draft['auto_title']):
+                                    session_title.set_value(ticket['title'])
+                                    draft['auto_title'] = ticket['title']
+                            draft['ticket_key'] = key
+                            issue_label.set_text(issue_description(key))
+                            return True
+
+                        def open_issue_picker():
+                            draft['picker_version'] = self.on_choose_edit_issue(
+                                row['id'], row['kind'], choose_draft)
+
+                        with ui.row().classes('w-full items-center justify-between gap-2'):
+                            with ui.column().classes('gap-0 flex-1 min-w-0'):
+                                ui.label('Jira issue').classes('text-caption text-grey-7')
+                                issue_label = ui.label(issue_description(draft['ticket_key'])).classes(
+                                    'font-medium text-body2 break-words')
+                            ui.button('Change', on_click=open_issue_picker).props(
+                                'flat dense no-caps').tooltip('Choose from accessible Jira issues')
                         note = ui.textarea('Notes', value=row['note']).classes('w-full')
 
-                        def save_edit():
+                        def finish_edit():
+                            if not draft['open']:
+                                return
+                            draft['open'] = False
+                            self.on_close_edit_issue(row['id'], draft['picker_version'])
+
+                        dialog.on('hide', finish_edit)
+
+                        def apply_edit():
                             try:
                                 self.timesheet.edit_session(
                                     row['id'],
                                     started_at=edited_local_timestamp(start.value, row['started_at']),
                                     ended_at=edited_local_timestamp(end.value, row['ended_at']),
-                                    ticket_key=issue.value, note=note.value or '',
+                                    ticket_key=draft['ticket_key'], note=note.value or '',
                                     title=session_title.value or row['title'],
                                 )
                             except Exception as exc:
                                 ui.notify(str(exc), type='negative')
-                                return
+                                return False
                             dialog.close()
+                            finish_edit()
                             render_sessions.refresh()
+                            return True
 
-                        with ui.row():
-                            ui.button('Save changes', on_click=save_edit)
+                        with ui.row().classes('w-full justify-end'):
                             ui.button('Cancel', on_click=dialog.close).props('flat')
+                            ui.button('Save changes', on_click=apply_edit)
                     dialog.open()
 
                 def delete_dialog(row):

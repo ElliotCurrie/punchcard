@@ -82,6 +82,10 @@ class Timesheet:
         self.database.edit_session(session_id, **changes)
         self._refresh_loaded_days()
 
+    def associate_meeting(self, session_id: int, issue_key: str | None) -> None:
+        self.database.associate_completed_meeting(session_id, issue_key)
+        self._refresh_loaded_days()
+
     def delete_session(self, session_id: int) -> None:
         self.database.delete_session(session_id)
         self._refresh_loaded_days()
