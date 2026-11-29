@@ -4,13 +4,16 @@ from nicegui import ui
 from .layout import window_layout, open_view, format_elapsed
 
 class Widget:
-    def __init__(self, desktop, tracker, jira, settings, connectivity, *, on_toggle_tracking):
+    def __init__(self, desktop, tracker, jira, settings, connectivity, *, on_toggle_tracking,
+                 on_choose_tracking_issue, on_choose_meeting_issue):
         self.desktop = desktop
         self.tracker = tracker
         self.jira = jira
         self.settings = settings
         self.connectivity = connectivity
         self.on_toggle_tracking = on_toggle_tracking
+        self.on_choose_tracking_issue = on_choose_tracking_issue
+        self.on_choose_meeting_issue = on_choose_meeting_issue
         self._revision = 0
 
     def invalidate(self, *_args) -> None:
@@ -45,44 +48,70 @@ class Widget:
 
                 refresh_connectivity_display()
 
-                with ui.row().classes('w-full items-center justify-between'):
-                    ui.label('Working on').classes('text-caption text-grey-7')
+                # Activity identity and Jira association share one layout for
+                # ticket work, Teams meetings and the paused state. Selecting a
+                # different issue still has mode-specific application semantics.
+                ui.label('Current activity').classes(
+                    'text-caption text-grey-7')
+                activity_title = ui.label('Not tracking').classes(
+                    'w-full min-w-0 font-medium text-blue-grey-9 '
+                    'text-ellipsis overflow-hidden whitespace-nowrap')
 
-                    async def choose_issue():
-                        # Use cached issues where possible; refresh when empty.
-                        if self.jira.list_tickets() or self.connectivity.status('jira') == 'offline':
-                            open_view(self.desktop, 'tickets', reload=True)
-                            return
+                async def choose_issue():
+                    active = self.tracker.status()['current']
+                    if active and active['kind'] == 'meeting':
+                        self.on_choose_meeting_issue(active['id'])
+                        return
+                    # Use cached issues where possible; refresh when empty.
+                    if self.jira.list_tickets() or self.connectivity.status('jira') == 'offline':
+                        self.on_choose_tracking_issue()
+                        return
 
-                        choose_button.disable()
-                        choose_button.props('loading')
-                        try:
-                            issues = await asyncio.to_thread(self.jira.refresh_tickets)
-                            assigned = sum(bool(t['assigned']) for t in issues)
-                            if not assigned:
-                                ui.notify('No unfinished assigned issues found', type='warning')
-                        except ConnectionError:
-                            ui.notify('Jira unavailable. Showing cached issues.', type='warning')
-                        except Exception as exc:
-                            ui.notify(f'Could not fetch Jira issues: {exc}', type='negative')
-                        finally:
-                            choose_button.props(remove='loading')
-                            choose_button.enable()
-                        # A failed refresh must never prevent access to the offline picker.
-                        open_view(self.desktop, 'tickets', reload=True)
+                    choose_button.disable()
+                    choose_button.props('loading')
+                    try:
+                        issues = await asyncio.to_thread(self.jira.refresh_tickets)
+                        assigned = sum(bool(t['assigned']) for t in issues)
+                        if not assigned:
+                            ui.notify('No unfinished assigned issues found', type='warning')
+                    except ConnectionError:
+                        ui.notify('Jira unavailable. Showing cached issues.', type='warning')
+                    except Exception as exc:
+                        ui.notify(f'Could not fetch Jira issues: {exc}', type='negative')
+                    finally:
+                        choose_button.props(remove='loading')
+                        choose_button.enable()
+                    # A failed refresh must never prevent access to the offline picker.
+                    self.on_choose_tracking_issue()
 
-                    with ui.row().classes('w-full items-center no-wrap gap-2'):
-                        choose_button = ui.button(
-                            icon='edit', on_click=choose_issue
-                        ).props('round size=sm').tooltip('Change Jira issue')
-
-                        current_issue_label = ui.label('Select a Jira issue').classes(
-                            'font-medium text-blue-grey-9 text-ellipsis overflow-hidden whitespace-nowrap flex-1 min-w-0'
-                        )
+                # The pencil alone opens Jira selection; issue details are
+                # informational, not another clickable surface. This same
+                # control serves tracking, meetings, and the paused state.
+                with ui.row().classes('w-full items-center no-wrap gap-3').style(
+                    'min-height: 36px; padding: 0 2px;'
+                ):
+                    choose_button = ui.button(icon='edit', on_click=choose_issue).props(
+                        'round dense unelevated color=primary'
+                    ).classes('shrink-0').style('width: 32px; height: 32px;')
+                    choose_button.tooltip('Choose or change Jira issue')
+                    association_label = ui.label('Choose Jira issue').classes(
+                        'min-w-0 flex-1 text-left text-sm text-blue-grey-9 '
+                        'text-ellipsis overflow-hidden whitespace-nowrap')
 
                 time_label = ui.label('00:00:00').classes('text-3xl font-semibold text-blue-grey-9').style(
                     'font-family: "Segoe UI", Arial, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: 0;')
-                details_label = ui.label('Not tracking').classes('text-xs text-grey-7')
+
+                # Keep Jira summaries cached between timer ticks; refresh when
+                # the association changes or the Jira cache announces a revision.
+                issue_display = {'key': None, 'revision': None, 'summary': None}
+
+                def meeting_issue_text(key: str) -> str:
+                    if key != issue_display['key'] or self._revision != issue_display['revision']:
+                        record = self.jira.get_ticket(key)
+                        summary = (record or {}).get('title') or ''
+                        issue_display.update(key=key, revision=self._revision, summary=summary)
+                    summary = issue_display['summary']
+                    return f'{key} · {summary}' if summary else key
 
                 def refresh_tracking_display():
                     s = self.tracker.status()
@@ -100,22 +129,23 @@ class Widget:
                         note_button.set_icon('edit_note' if has_note else 'note_add')
                         button_state['has_note'] = has_note
                     if active:
-                        if active['kind'] == 'ticket':
-                            current_issue_label.set_text(f"{active['ticket_key']} · {active['title']}")
+                        activity_title.set_text(active['title'])
+                        if active['kind'] == 'meeting':
+                            key = active.get('ticket_key')
+                            association_label.set_text(
+                                meeting_issue_text(key) if key else 'Choose Jira issue')
                         else:
-                            current_issue_label.set_text('Teams call')
+                            association_label.set_text(active.get('ticket_key') or 'Choose Jira issue')
                         time_label.set_text(format_elapsed(s['elapsed_seconds']))
                         status_badge.set_text('Tracking' if active['kind'] == 'ticket' else 'Meeting')
                         status_badge.props('color=positive' if active['kind'] == 'ticket' else 'color=orange')
-                        details_label.set_text(active['title'][:60])
                     else:
                         last = self.jira.get_ticket(s['last_ticket']) if s['last_ticket'] else None
-                        current_issue_label.set_text(
-                            f"{last['issue_key']} · {last['title']}" if last else 'Select a Jira issue')
+                        activity_title.set_text(last['title'] if last else 'Not tracking')
+                        association_label.set_text(last['issue_key'] if last else 'Choose Jira issue')
                         time_label.set_text('00:00:00')
                         status_badge.set_text('Paused')
                         status_badge.props('color=grey')
-                        details_label.set_text('Choose an issue or resume tracking')
 
                 def pause_resume():
                     if not self.on_toggle_tracking():

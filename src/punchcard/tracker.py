@@ -13,22 +13,24 @@ from .events import EventHook
 
 
 class SessionTracker:
-    def __init__(self, database: Database):
+    def __init__(self, database: Database, *, default_meeting_issue=None):
         self.database = database
+        self.default_meeting_issue = default_meeting_issue or (lambda: None)
         self.lock = threading.RLock()
         self.on_change = EventHook('tracker.changed')
         self.on_session_completed = EventHook('tracker.session_completed')
         self._windows_locked = False
         self._call_present = False
         self._ignore_call_until_end = False
+        self._ignored_call_since: str | None = None
         self._resume_ticket: tuple[str, str] | None = None
         self.database.recover_interrupted_session()
         self.active_session: dict | None = self.database.current_session()
 
-    def _finish_active(self, reason: str) -> tuple[str | None, dict | None]:
+    def _finish_active(self, reason: str, *, when: str | None = None) -> tuple[str | None, dict | None]:
         """Persist a completed session; caller announces it after releasing lock."""
         previous = self.active_session
-        boundary = self.database.close_session(reason)
+        boundary = self.database.close_session(reason, when=when)
         return boundary, ({**previous, 'ended_at': boundary, 'stop_reason': reason}
                           if previous is not None and boundary is not None else None)
 
@@ -59,7 +61,7 @@ class SessionTracker:
     def start_manual_meeting(self, title: str = 'Teams call') -> None:
         with self.lock:
             boundary, completed = self._finish_active('meeting_started')
-            self.database.start_session('meeting', None, title, when=boundary)
+            self.database.start_session('meeting', self.default_meeting_issue(), title, when=boundary)
             self._refresh_active()
         self._notify(completed)
 
@@ -77,7 +79,7 @@ class SessionTracker:
                 self._resume_ticket = ((current['ticket_key'], current['title'])
                                        if current and current['kind'] == 'ticket' else None)
                 boundary, completed = self._finish_active('teams_call_started')
-                self.database.start_session('meeting', None, title, metadata=metadata, when=boundary)
+                self.database.start_session('meeting', self.default_meeting_issue(), title, metadata=metadata, when=boundary)
                 self._refresh_active()
         self._notify(completed)
 
@@ -90,10 +92,46 @@ class SessionTracker:
             self._refresh_active()
         self._notify()
 
+    def on_teams_call_switched(self, title: str, metadata: dict, *, when: str | None = None) -> None:
+        """Split consecutive calls, even if the previous meeting was paused manually.
+
+        Pausing suppresses the *current* call, not every future call. The monitor
+        may report a title transition without ever emitting an end/start pair.
+        """
+        with self.lock:
+            if not self._call_present or self._windows_locked:
+                return
+            self._ignore_call_until_end = False
+            ignored_since = self._ignored_call_since
+            self._ignored_call_since = None
+            current = self.active_session
+            # The first sighting of the next meeting can predate a manual pause
+            # if its confirmation comes on the following polling interval.
+            # Avoid overlapping that closed session with the newly started one.
+            if ignored_since and when and datetime.fromisoformat(when) < datetime.fromisoformat(ignored_since):
+                when = ignored_since
+            if current and current['kind'] == 'meeting':
+                boundary, completed = self._finish_active('teams_call_switched', when=when)
+            else:
+                # A paused call has no active meeting to finish. A user may have
+                # started a Jira issue in the meantime; interrupt it normally.
+                self._resume_ticket = ((current['ticket_key'], current['title'])
+                                       if current and current['kind'] == 'ticket' else None)
+                boundary, completed = self._finish_active('teams_call_started', when=when)
+            self.database.start_session(
+                'meeting', self.default_meeting_issue(), title, metadata=metadata,
+                when=boundary or when,
+            )
+            self._refresh_active()
+        # Preserve the interrupted issue only when appropriate, never resurrect
+        # a pre-pause issue when the next call starts.
+        self._notify(completed)
+
     def on_teams_call_ended(self) -> None:
         with self.lock:
             self._call_present = False
             self._ignore_call_until_end = False
+            self._ignored_call_since = None
             current = self.active_session
             completed = None
             if current and current['kind'] == 'meeting':
@@ -110,7 +148,8 @@ class SessionTracker:
             self._windows_locked = True
             self._resume_ticket = None
             self._ignore_call_until_end = self._call_present
-            _, completed = self._finish_active('windows_lock')
+            boundary, completed = self._finish_active('windows_lock')
+            self._ignored_call_since = boundary if self._ignore_call_until_end else None
             self._refresh_active()
         self._notify(completed)
 
@@ -123,12 +162,27 @@ class SessionTracker:
     def pause(self, reason: str = 'manual') -> None:
         with self.lock:
             current = self.active_session
-            if self._call_present and current and current['kind'] == 'meeting':
+            ignoring = bool(self._call_present and current and current['kind'] == 'meeting')
+            if ignoring:
                 self._ignore_call_until_end = True
                 self._resume_ticket = None
-            _, completed = self._finish_active(reason)
+            boundary, completed = self._finish_active(reason)
+            if ignoring:
+                self._ignored_call_since = boundary
             self._refresh_active()
         self._notify(completed)
+
+    def associate_active_meeting(self, session_id: int, issue_key: str | None) -> None:
+        """Edit the live meeting without affecting the interrupted Jira issue."""
+        with self.lock:
+            current = self.active_session
+            if not current or current['id'] != session_id or current['kind'] != 'meeting':
+                raise ValueError('The active meeting has changed. Edit it in Timesheet instead.')
+            if current['ticket_key'] == (issue_key or None):
+                return
+            self.database.associate_active_meeting(session_id, issue_key)
+            self._refresh_active()
+        self._notify()
 
     def update_active_note(self, session_id: int, note: str) -> None:
         """Edit the exact active session, not whichever session starts next."""
